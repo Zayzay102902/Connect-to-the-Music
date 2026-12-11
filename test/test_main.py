@@ -551,3 +551,39 @@ def test_playlist_tracks_not_found():
     with patch.object(main_module, "get_db_conn", fake_db_returning(None)):
         response = client.get("/playlist_tracks", params={"name": "Nope", "user_id": "u1"})
     assert response.status_code == 404
+
+
+# ---------------- Delete playlist (Spotify /me/library) ----------------
+
+
+def delete_with(row, delete_side_effect):
+    db = fake_db_returning(row)
+    with patch.object(main_module, "get_db_conn", db), \
+         patch("main.get_valid_spotify_token", return_value="fake_sp_token"), \
+         patch("main.get_valid_youtube_token", return_value="fake_yt_token"), \
+         patch("main.requests.delete", side_effect=delete_side_effect) as delete:
+        response = client.delete("/delete_playlist?name=Mix&platform=both&user_id=u1")
+    return response, delete
+
+
+def test_delete_spotify_playlist_uses_me_library():
+    response, delete = delete_with(
+        (7, "spotify", None, "SPID"), lambda *a, **k: fake_response(200)
+    )
+    assert response.status_code == 200
+    delete.assert_called_once()
+    args, kwargs = delete.call_args
+    assert args[0] == "https://api.spotify.com/v1/me/library"
+    assert kwargs["params"] == {"uris": "spotify:playlist:SPID"}
+    assert kwargs["headers"]["Authorization"] == "Bearer fake_sp_token"
+
+
+def test_delete_spotify_failure_keeps_everything():
+    # Spotify refuses: YouTube must not be deleted and the DB row must stay.
+    response, delete = delete_with(
+        (7, "both", "YTID", "SPID"), lambda *a, **k: fake_response(403)
+    )
+    assert response.status_code == 502
+    assert "HTTP 403" in response.json()["detail"]
+    delete.assert_called_once()  # only the Spotify call; YouTube never reached
+    assert "googleapis" not in delete.call_args[0][0]

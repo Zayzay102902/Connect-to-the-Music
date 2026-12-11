@@ -1,5 +1,6 @@
 import os, psycopg2, json, base64, re, uuid, html, hmac, unicodedata
 import requests
+import logging
 import anthropic
 import autosync
 from contextlib import contextmanager
@@ -17,6 +18,7 @@ from google.auth.transport.requests import Request as GoogleRequest
 from psycopg2 import pool as pg_pool
 
 app = FastAPI()
+logger = logging.getLogger(__name__)
 
 # Serve frontend static files (styles.css, app.js, etc.)
 app.mount("/static", StaticFiles(directory="."), name="static")
@@ -825,16 +827,35 @@ def delete_playlist(name: str, platform: Platform, user_id: str):
                 else None
             )
 
+            # Spotify goes first: if it refuses, we stop before touching
+            # YouTube or the database, so the user can simply retry.
+            if current_platform in (Platform.SPOTIFY, Platform.BOTH) and sp_id:
+                # Spotify has no "delete playlist"; removing it from the
+                # user's library (unfollowing) is the equivalent. The old
+                # DELETE /playlists/{id}/followers was removed in the
+                # February 2026 Web API changes in favour of /me/library.
+                sp_response = requests.delete(
+                    "https://api.spotify.com/v1/me/library",
+                    headers={"Authorization": f"Bearer {sp_access_token}"},
+                    params={"uris": f"spotify:playlist:{sp_id}"},
+                    timeout=10,
+                )
+                if sp_response.status_code != 200:
+                    logger.warning(
+                        "Spotify unfollow failed for playlist %s: HTTP %s %s",
+                        sp_id,
+                        sp_response.status_code,
+                        sp_response.text[:500],
+                    )
+                    raise HTTPException(
+                        status_code=502,
+                        detail=f"Spotify refused to remove the playlist (HTTP {sp_response.status_code}). Nothing was deleted.",
+                    )
+
             if current_platform in (Platform.YOUTUBE, Platform.BOTH) and yt_id:
                 requests.delete(
                     f"https://www.googleapis.com/youtube/v3/playlists?id={yt_id}",
                     headers={"Authorization": f"Bearer {yt_access_token}"},
-                )
-
-            if current_platform in (Platform.SPOTIFY, Platform.BOTH) and sp_id:
-                requests.delete(
-                    f"https://api.spotify.com/v1/playlists/{sp_id}/followers",
-                    headers={"Authorization": f"Bearer {sp_access_token}"},
                 )
 
             try:
